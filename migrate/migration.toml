@@ -1,0 +1,79 @@
+# Migration settings for the real data (data/ or ~/.local/share/budgetbash/legacy-csv/).
+# Used by: python3 migrate/csv_to_sqlite.py --data <dir> --config migrate/migration.toml
+
+# Every account name that appears in the CSVs (column "Type" in cashflow) must be listed here.
+# kind: bank | broker | cash | wallet
+[accounts]
+Hype    = { kind = "bank", import_profile = "hype" }
+BBVA    = { kind = "bank" }
+Revolut = { kind = "bank" }
+ING     = { kind = "bank" }
+INGCD   = { kind = "bank" }
+Money   = { kind = "bank" }
+Amazon  = { kind = "wallet" }
+Cash    = { kind = "cash" }
+Directa = { kind = "broker" }
+Bitget  = { kind = "broker" }
+
+# Investments CSVs only name the asset class: this says which account holds it.
+[custody]
+ETFs             = "Directa"
+Cryptocurrencies = "Bitget"
+
+[asset_classes]
+ETFs             = { kind = "etf", decimals = 6 }
+Cryptocurrencies = { kind = "crypto", decimals = 8 }
+
+[currencies]
+EUR = 2
+
+[pairing]
+transfer_days = 3   # max date difference between the two sides of a transfer
+invest_days   = 5   # max date difference between an Invest cash row and its Buy row
+
+# Category renames (subcategory is kept).
+[category_remap]
+Employment = "Income"
+
+# Fixes for single rows. `expect` must match the original value, otherwise the migration stops.
+# `move` copies a field's value into another field before `set` is applied.
+[[row_fix]]
+file   = "2024/cashflow/2024-12_cashflow.csv"
+line   = 17
+reason = "missing comma: 'GroceriesFood' and the description sits in the Subcategory column"
+expect = { Category = "GroceriesFood" }
+move   = { Subcategory = "Description" }
+set    = { Category = "Groceries", Subcategory = "Food" }
+
+# Transfers the automatic pairing cannot find: the listed rows (file:line) become one transfer.
+# Amounts must sum to 0; any number of rows, any dates.
+[[transfer_link]]
+refs   = ["2025/cashflow/2025-01_cashflow.csv:13", "2025/cashflow/2025-01_cashflow.csv:36"]
+reason = "cash withdrawal recorded 9 days apart (Hype -150 on 01-23, Cash +150 on 01-14)"
+
+[[transfer_link]]
+refs   = ["2026/cashflow/2026-07_cashflow.csv:28",
+          "2026/cashflow/2026-07_cashflow.csv:12",
+          "2026/cashflow/2026-07_cashflow.csv:14"]
+reason = "Revolut -100 arrived on Hype as two +50 transfers"
+
+[[row_fix]]
+file   = "2024/cashflow/2024-09_cashflow.csv"
+line   = 42
+reason = "3 decimals on EUR; -0.60 makes the verified 2024 Cash checkpoint (300.00) match exactly"
+expect = { Qty = "-0.599" }
+set    = { Qty = "-0.60" }
+
+[[row_fix]]
+file   = "2025/cashflow/2025-08_cashflow.csv"
+line   = 20
+reason = "year typo"
+expect = { Date = "2205-08-14" }
+set    = { Date = "2025-08-14" }
+
+[[row_fix]]
+file   = "2025/cashflow/2025-09_cashflow.csv"
+line   = 4
+reason = "year typo"
+expect = { Date = "2205-09-03" }
+set    = { Date = "2025-09-03" }

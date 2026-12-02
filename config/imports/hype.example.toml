@@ -1,0 +1,39 @@
+# BudgetBash import profile for the Hype "Lista movimenti" CSV export (example).
+# Copy to ~/.config/budgetbash/imports/hype.toml and adapt.
+# Used by:  bb import hype <file.csv> [--apply]
+#
+# Each [[rule]] matches on any of: kind (column Tipologia), name (Nome), description (Descrizione),
+# direction ("in" / "out"). Patterns are case-insensitive regular expressions.
+# The first matching rule wins. A rule sets either `transfer = "<own account>"`
+# or `category` + `subcategory`. Rows no rule matches are imported as Uncategorized.
+
+account = "Hype"          # account name in the database
+match_window_days = 3     # rows already entered by hand: same amount within ±3 days
+include_pending = false   # rows without "Data contabile" are imported once they are booked
+
+# Money moved to another own account becomes a transfer; it is linked automatically when the
+# other side already exists as an unmatched transfer with the opposite amount.
+[[rule]]
+name = "^Revolut$"
+transfer = "Revolut"
+
+[[rule]]
+description = "^ACCREDITO COMPETENZE"
+direction = "in"
+category = "Income"
+subcategory = "Salary"
+
+[[rule]]
+description = "^CANONE HYPE"
+category = "Subs"
+subcategory = "Bank"
+
+[[rule]]
+name = "^(lidl|esselunga|coop|conad|carrefour|eurospin|bennet|md )"
+category = "Groceries"
+subcategory = "Food"
+
+[[rule]]
+name = "^(eni|q8|ip |tamoil|esso)"
+category = "Transport"
+subcategory = "Gasoline"

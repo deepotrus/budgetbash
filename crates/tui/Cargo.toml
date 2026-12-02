@@ -1,0 +1,23 @@
+[package]
+name = "budgetbash"
+description = "BudgetBash terminal interface (ratatui)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "budgetbash_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "budgetbash"
+path = "src/main.rs"
+
+[dependencies]
+budgetbash-core.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+ratatui = "0.29.0"
+
+[dev-dependencies]
+tempfile.workspace = true

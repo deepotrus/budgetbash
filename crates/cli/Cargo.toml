@@ -1,0 +1,10 @@
+[package]
+name = "bb"
+description = "BudgetBash command line checks (balances, reconcile, prices, export)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+budgetbash-core.workspace = true
+chrono.workspace = true

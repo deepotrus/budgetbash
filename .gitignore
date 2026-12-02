@@ -18,3 +18,10 @@ ENV/
 *.DS_Store
 
 dummy
+
+# Personal data and generated databases
+data/
+*.db
+*.db.tmp
+import/**/*.csv
+target/

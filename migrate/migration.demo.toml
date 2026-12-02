@@ -1,0 +1,31 @@
+# Migration settings for the demo data (demo/).
+# python3 migrate/csv_to_sqlite.py --data demo --config migrate/migration.demo.toml --db demo/budget.db
+
+[accounts]
+Hype    = { kind = "bank", import_profile = "hype" }
+BBVA    = { kind = "bank" }
+Revolut = { kind = "bank" }
+Amazon  = { kind = "wallet" }
+Cash    = { kind = "cash" }
+Directa = { kind = "broker" }
+Bitget  = { kind = "broker" }
+
+[custody]
+ETFs             = "Directa"
+Cryptocurrencies = "Bitget"
+
+[asset_classes]
+ETFs             = { kind = "etf", decimals = 6 }
+Cryptocurrencies = { kind = "crypto", decimals = 8 }
+
+[currencies]
+EUR = 2
+
+[pairing]
+transfer_days = 3
+invest_days   = 5
+
+[category_remap]
+Employement = "Income"
+Financial   = "Income"
+Gift        = "Karma"
