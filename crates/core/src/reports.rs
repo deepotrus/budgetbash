@@ -103,8 +103,33 @@ pub struct Holding {
     pub qty: Amount,
     pub price: Option<(NaiveDate, Decimal)>,
     pub value: Option<Decimal>,
-    /// EUR paid in trades for this asset up to the date (net of sells).
+    /// Average cost of the units held: EUR paid in buys, less the average cost of units sold.
     pub cost_basis: Decimal,
+    /// Gains realized by sells up to the date: proceeds − average cost of the units sold.
+    pub realized: Decimal,
+}
+
+/// A sell of a single-asset trade, valued at average cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sale {
+    pub transaction_id: i64,
+    pub date: NaiveDate,
+    pub account: String,
+    pub asset: String,
+    pub qty: Amount,
+    /// EUR received.
+    pub proceeds: Decimal,
+    /// Average cost of the units sold.
+    pub cost: Decimal,
+    pub gain: Decimal,
+}
+
+/// Running average-cost position of one asset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Position {
+    held: Decimal,
+    cost: Decimal,
+    realized: Decimal,
 }
 
 impl Holding {
@@ -129,7 +154,7 @@ pub enum AssetFilter {
 }
 
 impl AssetFilter {
-    fn matches(&self, code: &str, kind: AssetKind) -> bool {
+    pub fn matches(&self, code: &str, kind: AssetKind) -> bool {
         match self {
             AssetFilter::All => kind != AssetKind::Currency,
             AssetFilter::Kind(k) => kind == *k,
@@ -366,8 +391,10 @@ impl Db {
             let qty = Amount::new(minor, asset.unit);
             let price = self.price_at(&asset.code, date)?;
             let value = price.map(|(_, close)| qty.to_decimal() * close);
+            let position = cost.get(&asset.code).copied().unwrap_or_default();
             out.push(Holding {
-                cost_basis: cost.get(&asset.code).copied().unwrap_or(Decimal::ZERO),
+                cost_basis: position.cost,
+                realized: position.realized,
                 asset: asset.code,
                 name: asset.name,
                 kind: asset.kind,
@@ -392,32 +419,81 @@ impl Db {
                 .cost_basis_at(date)?
                 .into_iter()
                 .filter(|(code, _)| kinds.get(code).is_some_and(|(kind, _)| filter.matches(code, *kind)))
-                .map(|(_, v)| v)
+                .map(|(_, p)| p.cost)
                 .sum();
             out.push(InvestmentPoint { date, value, cost_basis });
         }
         Ok(out)
     }
 
-    /// EUR paid per asset in trades with exactly one non-EUR leg, up to `date`.
-    fn cost_basis_at(&self, date: NaiveDate) -> Result<BTreeMap<String, Decimal>> {
+    /// Average-cost position per asset up to `date`, from the trades with exactly one non-EUR
+    /// leg (crypto swaps are not counted). Units in the opening checkpoint count at zero cost.
+    fn cost_basis_at(&self, date: NaiveDate) -> Result<BTreeMap<String, Position>> {
+        Ok(self.walk_trades(date)?.0)
+    }
+
+    /// Sells in `period`, valued at average cost.
+    pub fn sales(&self, period: Period) -> Result<Vec<Sale>> {
+        let (from, to) = period.range();
+        Ok(self.walk_trades(to)?.1.into_iter().filter(|s| s.date >= from).collect())
+    }
+
+    fn walk_trades(&self, until: NaiveDate) -> Result<(BTreeMap<String, Position>, Vec<Sale>)> {
+        let mut positions: BTreeMap<String, Position> = BTreeMap::new();
+        if let Some(year) = self.opening_year()? {
+            let mut stmt = self.conn.prepare(
+                "SELECT k.asset, SUM(k.qty), s.unit FROM checkpoints k JOIN assets s ON s.code = k.asset
+                 WHERE k.year = ?1 AND s.kind <> 'currency' GROUP BY k.asset",
+            )?;
+            let rows = stmt.query_map([year], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+            for row in rows {
+                let (asset, minor, unit) = row?;
+                positions.entry(asset).or_default().held = Decimal::from(minor) / Decimal::from(unit);
+            }
+        }
         let mut stmt = self.conn.prepare(
-            "SELECT al.asset, -SUM(el.qty)
+            "SELECT t.id, al.date, a.name, al.asset, al.qty, s.unit,
+                    COALESCE((SELECT SUM(e.qty) FROM legs e WHERE e.transaction_id = t.id AND e.asset = 'EUR'), 0)
              FROM transactions t
              JOIN categories c ON c.id = t.category_id AND c.kind = 'trade'
-             JOIN legs el      ON el.transaction_id = t.id AND el.asset = 'EUR'
              JOIN legs al      ON al.transaction_id = t.id AND al.asset <> 'EUR'
-             WHERE el.date <= ?1
+             JOIN assets s     ON s.code = al.asset
+             JOIN accounts a   ON a.id = al.account_id
+             WHERE al.date <= ?1
                AND (SELECT COUNT(*) FROM legs x WHERE x.transaction_id = t.id AND x.asset <> 'EUR') = 1
-             GROUP BY al.asset",
+             ORDER BY al.date, t.id",
         )?;
-        let rows = stmt.query_map([date], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([until], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, NaiveDate>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut sales = Vec::new();
         for row in rows {
-            let (asset, cents) = row?;
-            out.insert(asset, Decimal::from(cents) / Decimal::from(EUR_UNIT));
+            let (transaction_id, date, account, asset, minor, unit, eur_minor) = row?;
+            let qty = Decimal::from(minor) / Decimal::from(unit);
+            let eur = Decimal::from(eur_minor) / Decimal::from(EUR_UNIT);
+            let p = positions.entry(asset.clone()).or_default();
+            if minor >= 0 {
+                p.held += qty;
+                p.cost -= eur;
+            } else {
+                let sold = -qty;
+                let cost = if p.held > Decimal::ZERO { (p.cost * sold.min(p.held) / p.held).round_dp(2) } else { Decimal::ZERO };
+                let gain = eur - cost;
+                p.held -= sold;
+                p.cost -= cost;
+                p.realized += gain;
+                sales.push(Sale { transaction_id, date, account, asset, qty: Amount::new(minor, unit), proceeds: eur, cost, gain });
+            }
         }
-        Ok(out)
+        Ok((positions, sales))
     }
 
     // ------------------------------------------------------------------ transactions

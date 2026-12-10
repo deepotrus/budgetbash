@@ -124,6 +124,44 @@ impl Db {
     }
 }
 
+impl Db {
+    /// Record the missing other side of an unmatched transfer on `account`: a leg with the
+    /// opposite amount on the same date, added to the same transaction, which becomes `ok`.
+    /// The existing legs (and their import keys) are kept as they are.
+    pub fn complete_transfer(&mut self, transaction_id: i64, account: &str) -> Result<()> {
+        let txn = self.transaction(transaction_id)?;
+        if txn.kind != CategoryKind::Transfer || txn.status != TxnStatus::Unmatched {
+            return Err(Error::Invalid(format!("transaction {transaction_id} is not an unmatched transfer")));
+        }
+        let account_id = self.account_id(account)?;
+        if txn.legs.iter().any(|l| l.account == account) {
+            return Err(Error::Invalid(format!("the other side must be on another account than {account}")));
+        }
+        let date = txn.legs.iter().map(|l| l.date).max().ok_or_else(|| Error::Invalid("transfer has no legs".to_string()))?;
+        let mut sums: BTreeMap<&str, i64> = BTreeMap::new();
+        for leg in &txn.legs {
+            *sums.entry(leg.asset.as_str()).or_default() += leg.qty.minor;
+        }
+        sums.retain(|_, s| *s != 0);
+        if sums.is_empty() {
+            return Err(Error::Invalid(format!("transaction {transaction_id} already sums to 0")));
+        }
+        let tx = self.conn.transaction()?;
+        for leg in &txn.legs {
+            crate::ledger::ensure_open_year(&tx, leg.date.year())?;
+        }
+        for (asset, sum) in &sums {
+            tx.execute(
+                "INSERT INTO legs(transaction_id, account_id, asset, date, qty) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![transaction_id, account_id, asset, date, -sum],
+            )?;
+        }
+        tx.execute("UPDATE transactions SET status = 'ok' WHERE id = ?1", [transaction_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Writes of a link (callers validate): one new ok transfer owns all legs of `ids`.
 pub(crate) fn link_in(conn: &Connection, ids: &[i64], description: &str, source: &str) -> Result<i64> {
     let category = category_id(conn, "Transfer", "Internal", CategoryKind::Transfer)?;

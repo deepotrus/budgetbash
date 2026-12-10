@@ -1,5 +1,5 @@
 //! Render tabs to text without a terminal (for checking layouts):
-//!   cargo run -p budgetbash --example snapshot -- --db PATH [--size 160x45] [--date YYYY-MM-DD] [KEYS]
+//!   cargo run -p budgetbash --example snapshot -- --db PATH [--size 160x45] [--date YYYY-MM-DD] [--downloads DIR] [KEYS]
 //! KEYS are typed before the snapshot, one tab per "|", e.g. "1|2|3|4" or "3u|3e".
 //! With --html FILE the snapshots are also written as a colored HTML page.
 
@@ -23,6 +23,9 @@ fn main() {
     let today = get("--date").map(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").unwrap()).unwrap_or_else(|| chrono::Local::now().date_naive());
     let script = args.last().filter(|a| !a.starts_with("--") && args.len() % 2 == 1).cloned().unwrap_or_else(|| "1|2|3|4".to_string());
     let mut app = App::new(db, today).expect("app");
+    if let Some(dir) = get("--downloads") {
+        app.downloads = dir.into();
+    }
     let mut html = String::from("<!doctype html><meta charset=utf-8><title>BudgetBash screens</title><body style='background:#1a1b26;color:#c0caf5;font-family:DejaVu Sans Mono,monospace;font-size:13px'>");
     for keys in script.split('|') {
         for c in keys.chars() {

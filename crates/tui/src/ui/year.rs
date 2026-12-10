@@ -64,6 +64,10 @@ fn draw_kpis(frame: &mut Frame, data: &YearData, area: Rect) {
         spans.push(label(&format!(" ({})", pct0(saved / income))));
     }
     spans.extend([sep(), label("invested "), Span::styled(eur0(data.total_invested().to_decimal()), Style::default().fg(CYAN))]);
+    if !data.realized.is_zero() {
+        let color = if data.realized > Decimal::ZERO { GREEN } else { RED };
+        spans.extend([sep(), label("realized "), Span::styled(signed0(data.realized), Style::default().fg(color))]);
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -272,7 +276,7 @@ fn draw_investments(frame: &mut Frame, app: &App, data: &YearData, area: Rect) {
     let block = panel_line(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let rows = data.holdings.len() as u16;
+    let rows = data.holdings.len() as u16 + u16::from(!data.realized.is_zero());
     let [chart_area, table_area] = Layout::vertical([Constraint::Min(4), Constraint::Length(rows + 2)]).areas(inner);
 
     let value: Vec<(f64, f64)> = data.investments.iter().enumerate().map(|(i, p)| (i as f64, f64_of(p.value))).collect();
@@ -322,6 +326,13 @@ fn draw_investments(frame: &mut Frame, app: &App, data: &YearData, area: Rect) {
         lines.push(holding_line(&format!(" {name}"), Some(value), h.cost_basis, name_w + 1, nw));
     }
     lines.push(holding_line(" total", Some(tv), tc, name_w + 1, nw).bold());
+    if !data.realized.is_zero() {
+        let color = if data.realized > Decimal::ZERO { GREEN } else { RED };
+        lines.push(Line::from(vec![
+            Span::styled(fit(&format!(" realized in {} (sells, average cost)", data.year), name_w + 1 + 2 * nw), Style::default().fg(DIM)),
+            Span::styled(rfit(&signed0(data.realized), nw), Style::default().fg(color)),
+        ]));
+    }
     frame.render_widget(Paragraph::new(lines), table_area);
 }
 

@@ -38,6 +38,16 @@ pub fn signed0(value: Decimal) -> String {
     }
 }
 
+/// Signed with cents: `+173.25`, `-5.00`.
+pub fn signed2(value: Decimal) -> String {
+    let text = eur(value);
+    if value.round_dp(2) > Decimal::ZERO {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
 /// `0.0623` -> `+6.2%`.
 pub fn pct(ratio: Decimal) -> String {
     let p = (ratio * Decimal::from(100)).round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero);

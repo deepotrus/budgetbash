@@ -96,3 +96,26 @@ fn closed_years_have_no_unmatched_transfers() {
         assert!(!db.is_year_closed(year).unwrap(), "unmatched transfer in closed year {year}: {leg:?}");
     }
 }
+
+#[test]
+fn average_cost_equals_the_net_sql_view_while_nothing_was_sold() {
+    let Some((_dir, db)) = real_db() else { return };
+    let opening = db.opening_year().unwrap().unwrap();
+    let this_year = chrono::Datelike::year(&chrono::Local::now().date_naive());
+    if (opening..=this_year).any(|y| !db.sales(budgetbash_core::Period::Year(y)).unwrap().is_empty()) {
+        eprintln!("SKIPPED: there are sells; the view uses the net method");
+        return;
+    }
+    let mut stmt = db.conn().prepare("SELECT asset, month_end, invested_eur FROM v_cost_basis WHERE month_end <= date('now')").unwrap();
+    let rows: Vec<(String, NaiveDate, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert!(!rows.is_empty());
+    let mut compared = 0;
+    for (asset, date, invested) in rows {
+        let filter = budgetbash_core::reports::AssetFilter::Asset(asset.clone());
+        let Some(point) = db.investments_monthly(&filter, date, date).unwrap().pop() else { continue };
+        assert!((point.cost_basis - real(invested)).abs() < Decimal::new(1, 2), "{asset} {date}: {} vs {invested}", point.cost_basis);
+        compared += 1;
+    }
+    assert!(compared > 12, "compared {compared}");
+}

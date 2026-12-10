@@ -2,6 +2,7 @@ mod common;
 
 use budgetbash_core::reports::{AssetFilter, TxnFilter};
 use budgetbash_core::{Amount, AssetKind, CategoryKind, Period};
+use rust_decimal::Decimal;
 use common::*;
 
 fn eur(cents: i64) -> Amount {
@@ -173,4 +174,87 @@ fn export_writes_legs_and_checkpoint() {
     assert!(legs.contains(",Directa,IE00BK5BQT80,2.000000,Trade,Buy,trade,ok,Vanguard FTSE All-World,"));
     let checkpoint = std::fs::read_to_string(&files[1]).unwrap();
     assert!(checkpoint.contains("2025,Hype,EUR,4300.00"));
+}
+
+fn trade(db: &mut budgetbash_core::Db, date: &str, qty: &str, eur: &str) -> Result<i64, budgetbash_core::Error> {
+    let sub = if qty.starts_with('-') { "Sell" } else { "Buy" };
+    db.add_transaction(&budgetbash_core::NewTransaction {
+        category: "Trade".to_string(),
+        subcategory: sub.to_string(),
+        kind: CategoryKind::Trade,
+        description: String::new(),
+        status: budgetbash_core::TxnStatus::Ok,
+        source: "test".to_string(),
+        legs: vec![leg("Directa", "EUR", date, eur), leg("Directa", "IE00BK5BQT80", date, qty)],
+    })
+}
+
+#[test]
+fn sells_use_average_cost_and_record_realized_gains() {
+    let mut db = base();
+    flow(&mut db, "2025-03-01", "Directa", "2000", "Income", "Other");
+    for (date, close) in [("2025-03-31", "160"), ("2025-04-30", "170"), ("2025-05-31", "180")] {
+        db.insert_price("IE00BK5BQT80", d(date), dec(close), "test").unwrap();
+    }
+    trade(&mut db, "2025-03-03", "2", "-300").unwrap();
+    trade(&mut db, "2025-03-10", "2", "-340").unwrap();
+    let etf = |db: &budgetbash_core::Db, date: &str| {
+        db.holdings(d(date), &AssetFilter::Asset("IE00BK5BQT80".to_string())).unwrap().into_iter().next()
+    };
+    let h = etf(&db, "2025-03-31").unwrap();
+    assert_eq!((h.qty.to_string(), h.cost_basis, h.realized), ("4.000000".to_string(), dec("640"), dec("0")));
+
+    // sell 1 for 200: average cost 160 leaves 480 for 3 units, realized +40
+    let sell = trade(&mut db, "2025-04-02", "-1", "200").unwrap();
+    let h = etf(&db, "2025-04-30").unwrap();
+    assert_eq!((h.qty.to_string(), h.cost_basis, h.realized), ("3.000000".to_string(), dec("480"), dec("40")));
+    assert_eq!(h.gain(), Some(dec("30")), "3 x 170 - 480: unrealized only");
+
+    // cannot sell more than held, also when editing the sell
+    assert!(matches!(trade(&mut db, "2025-04-03", "-4", "800"), Err(budgetbash_core::Error::Invalid(m)) if m.contains("cannot sell")));
+    let too_much = budgetbash_core::NewTransaction {
+        category: "Trade".to_string(),
+        subcategory: "Sell".to_string(),
+        kind: CategoryKind::Trade,
+        description: String::new(),
+        status: budgetbash_core::TxnStatus::Ok,
+        source: "test".to_string(),
+        legs: vec![leg("Directa", "EUR", "2025-04-02", "900"), leg("Directa", "IE00BK5BQT80", "2025-04-02", "-5")],
+    };
+    assert!(matches!(db.update_transaction(sell, &too_much), Err(budgetbash_core::Error::Invalid(_))));
+    // editing the sell to all 4 units is allowed (its own 1 unit is not double counted)
+    let all_four = budgetbash_core::NewTransaction {
+        legs: vec![leg("Directa", "EUR", "2025-04-02", "700"), leg("Directa", "IE00BK5BQT80", "2025-04-02", "-4")],
+        ..too_much.clone()
+    };
+    db.update_transaction(sell, &all_four).unwrap();
+    assert!(etf(&db, "2025-04-30").is_none(), "sold out");
+    db.update_transaction(sell, &budgetbash_core::NewTransaction {
+        legs: vec![leg("Directa", "EUR", "2025-04-02", "200"), leg("Directa", "IE00BK5BQT80", "2025-04-02", "-1")],
+        ..too_much
+    })
+    .unwrap();
+
+    // sell the rest for 540 (cost 480): realized 40 + 60
+    trade(&mut db, "2025-05-05", "-3", "540").unwrap();
+    assert!(etf(&db, "2025-05-31").is_none());
+    let sales = db.sales(Period::Year(2025)).unwrap();
+    let got: Vec<(String, String, Decimal, Decimal, Decimal)> =
+        sales.iter().map(|s| (s.date.to_string(), s.qty.to_string(), s.proceeds, s.cost, s.gain)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("2025-04-02".to_string(), "-1.000000".to_string(), dec("200"), dec("160"), dec("40")),
+            ("2025-05-05".to_string(), "-3.000000".to_string(), dec("540"), dec("480"), dec("60")),
+        ]
+    );
+    assert_eq!(db.sales(Period::Month(2025, 4)).unwrap().len(), 1);
+
+    // the chart's paid line drops by the cost of the units sold
+    let series = db.investments_monthly(&AssetFilter::All, d("2025-03-01"), d("2025-05-31")).unwrap();
+    let paid: Vec<Decimal> = series.iter().map(|p| p.cost_basis).collect();
+    assert_eq!(paid, vec![dec("640"), dec("480"), dec("0")]);
+    // cashflow: invested is net (a sell is negative)
+    let months = db.cashflow_monthly(2025).unwrap();
+    assert_eq!((months[2].invested.minor, months[3].invested.minor, months[4].invested.minor), (64000, -20000, -54000));
 }

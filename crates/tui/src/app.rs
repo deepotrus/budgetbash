@@ -2,14 +2,17 @@
 //! Every read and write goes through `budgetbash_core::Db`, so its checks (closed years,
 //! balanced transfers, exact amounts) apply to the interface as well.
 
-use std::str::FromStr;
+use std::path::PathBuf;
 
 use budgetbash_core::importer::UNCATEGORIZED;
 use budgetbash_core::reports::{
     AssetFilter, CategoryVsAverage, Holding, InvestmentPoint, MonthCashflow, NamedTotal, NetworthPoint, TxnFilter,
 };
 use budgetbash_core::transfers::{Candidate, UnmatchedLeg};
-use budgetbash_core::{Amount, AssetKind, CategoryKind, Db, Error, NewLeg, NewTransaction, Period, Result, Transaction};
+
+pub use crate::import::{ImportFiles, ImportReview};
+pub use crate::form::{AddKind, CategoryLists, EtfChoice, Field, FormData, TradeContext, TxnForm};
+use budgetbash_core::{Amount, AssetKind, CategoryKind, Db, Error, Period, Result, Transaction};
 use chrono::{Datelike, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -61,6 +64,8 @@ pub struct YearData {
     pub subexpenses: Vec<NamedTotal>,
     pub investments: Vec<InvestmentPoint>,
     pub holdings: Vec<Holding>,
+    /// Gains realized by sells in the year (assets of the selected filter).
+    pub realized: Decimal,
 }
 
 impl YearData {
@@ -108,6 +113,8 @@ pub struct AccountsData {
     pub unmatched: Vec<UnmatchedLeg>,
     /// Candidates for the selected unmatched leg.
     pub candidates: Vec<Candidate>,
+    /// Gains realized by all sells so far.
+    pub realized: Decimal,
 }
 
 #[derive(Default)]
@@ -147,7 +154,7 @@ impl Picker {
     }
 
     /// Typing, moving and Backspace. Returns false for keys the picker does not use.
-    fn key(&mut self, key: KeyEvent) -> bool {
+    pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(self.matches().len().saturating_sub(1)),
@@ -165,137 +172,19 @@ impl Picker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddKind {
-    Expense,
-    Income,
-    Transfer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-    Kind,
-    Date,
-    Account,
-    ToAccount,
-    Amount,
-    Category,
-    Description,
-}
-
-/// New transaction by hand (EUR).
-pub struct AddForm {
-    pub kind: AddKind,
-    pub date: String,
-    pub account: usize,
-    pub to_account: usize,
-    pub amount: String,
-    pub category: String,
-    pub description: String,
-    pub field: usize,
-    pub accounts: Vec<String>,
-    /// Flow categories as "Category/Subcategory".
-    pub categories: Vec<String>,
-    pub error: Option<String>,
-}
-
-impl AddForm {
-    pub fn fields(&self) -> Vec<Field> {
-        match self.kind {
-            AddKind::Transfer => vec![Field::Kind, Field::Date, Field::Account, Field::ToAccount, Field::Amount, Field::Description],
-            _ => vec![Field::Kind, Field::Date, Field::Account, Field::Amount, Field::Category, Field::Description],
-        }
-    }
-
-    pub fn current_field(&self) -> Field {
-        let fields = self.fields();
-        fields[self.field.min(fields.len() - 1)]
-    }
-
-    /// First existing category containing what was typed (completed with →).
-    pub fn suggestion(&self) -> Option<&String> {
-        let typed = self.category.to_lowercase();
-        if typed.is_empty() {
-            return None;
-        }
-        self.categories
-            .iter()
-            .find(|c| c.to_lowercase().starts_with(&typed))
-            .or_else(|| self.categories.iter().find(|c| c.to_lowercase().contains(&typed)))
-    }
-
-    fn text_mut(&mut self) -> Option<&mut String> {
-        match self.current_field() {
-            Field::Date => Some(&mut self.date),
-            Field::Amount => Some(&mut self.amount),
-            Field::Category => Some(&mut self.category),
-            Field::Description => Some(&mut self.description),
-            _ => None,
-        }
-    }
-
-    fn cycle(&mut self, forward: bool) {
-        let step = |i: usize, n: usize| if forward { (i + 1) % n } else { (i + n - 1) % n };
-        match self.current_field() {
-            Field::Kind => {
-                self.kind = match (self.kind, forward) {
-                    (AddKind::Expense, true) | (AddKind::Transfer, false) => AddKind::Income,
-                    (AddKind::Income, true) | (AddKind::Expense, false) => AddKind::Transfer,
-                    (AddKind::Transfer, true) | (AddKind::Income, false) => AddKind::Expense,
-                }
-            }
-            Field::Account => self.account = step(self.account, self.accounts.len()),
-            Field::ToAccount => self.to_account = step(self.to_account, self.accounts.len()),
-            Field::Category if forward => {
-                if let Some(s) = self.suggestion().cloned() {
-                    self.category = s;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The transaction to write, or what is wrong with the form.
-    pub fn build(&self) -> std::result::Result<NewTransaction, String> {
-        let date = NaiveDate::parse_from_str(self.date.trim(), "%Y-%m-%d").map_err(|_| "date must be YYYY-MM-DD".to_string())?;
-        let amount = Decimal::from_str(self.amount.trim().replace(',', ".").as_str()).map_err(|_| "amount is not a number".to_string())?;
-        if amount <= Decimal::ZERO {
-            return Err("amount must be positive (the kind sets the sign)".to_string());
-        }
-        let account = &self.accounts[self.account];
-        let description = self.description.trim();
-        match self.kind {
-            AddKind::Transfer => {
-                let to = &self.accounts[self.to_account];
-                if to == account {
-                    return Err("choose two different accounts".to_string());
-                }
-                Ok(NewTransaction::transfer(
-                    description,
-                    vec![NewLeg::new(account, "EUR", date, -amount), NewLeg::new(to, "EUR", date, amount)],
-                ))
-            }
-            kind => {
-                let (category, subcategory) =
-                    self.category.trim().split_once('/').ok_or_else(|| "category must be Category/Subcategory".to_string())?;
-                if !self.categories.iter().any(|c| c == self.category.trim()) {
-                    return Err(format!("unknown category {:?} (→ completes)", self.category.trim()));
-                }
-                let qty = if kind == AddKind::Expense { -amount } else { amount };
-                Ok(NewTransaction::flow(category, subcategory, description, NewLeg::new(account, "EUR", date, qty)))
-            }
-        }
-    }
-}
-
 pub enum Modal {
     Help,
-    Recategorize { txn_id: i64, picker: Picker },
     ConfirmDelete { txn_id: i64, summary: String },
-    Add(Box<AddForm>),
+    /// New (`n`) or edit (`e`) a transaction.
+    Form(Box<TxnForm>),
     FilterAccount(Picker),
     FilterCategory(Picker),
-    Link { leg: UnmatchedLeg, candidates: Vec<Candidate>, selected: usize },
+    /// Import, step 1: choose a CSV file.
+    ImportFile(Box<ImportFiles>),
+    /// Import, step 2: the dry run; ⏎ applies it.
+    ImportPlan(Box<ImportReview>),
+    /// Rows: the candidates, then "add the other side on `accounts[account]`" (index = candidates.len()).
+    Link { leg: UnmatchedLeg, candidates: Vec<Candidate>, selected: usize, accounts: Vec<String>, account: usize },
 }
 
 pub struct Status {
@@ -325,6 +214,10 @@ pub struct App {
     pub status: Option<Status>,
     /// Price update requested: run by the main loop after the "updating" message is drawn.
     pub price_update_pending: bool,
+    /// Where the import dialog looks for CSV files (~/Downloads).
+    pub downloads: PathBuf,
+    /// The import rules (~/.config/budgetbash/imports/hype.toml).
+    pub import_profile: PathBuf,
     pub quit: bool,
 }
 
@@ -365,6 +258,8 @@ impl App {
             modal: None,
             status: None,
             price_update_pending: false,
+            downloads: PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads"),
+            import_profile: budgetbash_core::importer::ImportProfile::default_path(crate::import::BANK),
             quit: false,
         };
         app.reload()?;
@@ -416,8 +311,31 @@ impl App {
             subexpenses,
             investments: db.investments_monthly(filter, prev_end, end)?,
             holdings: db.holdings(end, filter)?,
+            realized: self.realized(Period::Year(year), filter)?,
         });
         Ok(())
+    }
+
+    /// Read a CSV file and plan its import with the profile (nothing is written).
+    fn plan_import(&self, path: PathBuf) -> std::result::Result<ImportReview, String> {
+        use budgetbash_core::importer::{hype, ImportProfile};
+        let profile = ImportProfile::load(crate::import::BANK, &self.import_profile).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let rows = hype::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let plan = self.db.plan_import(&profile, &rows).map_err(|e| e.to_string())?;
+        Ok(ImportReview { plan, files: vec![path], profile_path: self.import_profile.clone(), scroll: 0, error: None })
+    }
+
+    /// Sum of realized gains of the sells in `period` for the assets in `filter`.
+    fn realized(&self, period: Period, filter: &AssetFilter) -> Result<Decimal> {
+        let kinds: std::collections::BTreeMap<String, AssetKind> = self.db.assets()?.into_iter().map(|a| (a.code, a.kind)).collect();
+        Ok(self
+            .db
+            .sales(period)?
+            .iter()
+            .filter(|s| kinds.get(&s.asset).is_some_and(|k| filter.matches(&s.asset, *k)))
+            .map(|s| s.gain)
+            .sum())
     }
 
     pub fn load_month(&mut self) -> Result<()> {
@@ -489,6 +407,12 @@ impl App {
             networth: self.db.networth_at(today)?,
             unmatched,
             candidates,
+            realized: self
+                .years
+                .clone()
+                .into_iter()
+                .map(|y| self.realized(Period::Year(y), &AssetFilter::All))
+                .sum::<Result<Decimal>>()?,
         });
         Ok(())
     }
@@ -534,6 +458,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('i') => self.modal = Some(Modal::ImportFile(Box::new(ImportFiles::new(&self.downloads)))),
             KeyCode::Char(c @ '1'..='4') => self.tab = Tab::ALL[(c as usize) - ('1' as usize)],
             KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % 4],
             KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + 3) % 4],
@@ -672,23 +597,7 @@ impl App {
                 });
                 self.modal = Some(Modal::FilterCategory(Picker::new("Filter by category", options)));
             }
-            KeyCode::Char('e') | KeyCode::Enter => {
-                if let Some(t) = self.selected_txn() {
-                    let (id, kind) = (t.id, t.kind);
-                    let mut options = Vec::new();
-                    self.attempt(|app| {
-                        options = app
-                            .db
-                            .categories()?
-                            .into_iter()
-                            .filter(|(_, _, k)| *k == kind)
-                            .map(|(c, s, _)| format!("{c}/{s}"))
-                            .collect();
-                        Ok(())
-                    });
-                    self.modal = Some(Modal::Recategorize { txn_id: id, picker: Picker::new("Category", options) });
-                }
-            }
+            KeyCode::Char('e') | KeyCode::Enter => self.open_edit_form(),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(t) = self.selected_txn() {
                     let summary = format!(
@@ -724,23 +633,98 @@ impl App {
         self.attempt(App::load_txns);
     }
 
-    pub fn open_add_form(&mut self) {
-        let mut accounts = Vec::new();
-        let mut categories = Vec::new();
+    /// Accounts, brokers, ETFs and category lists for the form; `kind` selects the "same kind" list.
+    fn form_data(&mut self, kind: CategoryKind) -> Option<FormData> {
+        let mut out = None;
+        let since = self.today - chrono::Duration::days(365);
         self.attempt(|app| {
-            accounts = app.db.accounts()?.into_iter().map(|a| a.name).collect();
-            categories = app
+            let accounts: Vec<String> = app.db.accounts()?.into_iter().map(|a| a.name).collect();
+            // uses in the last 12 months per category and sign
+            let mut stmt = app.db.conn().prepare(
+                "SELECT c.category || '/' || c.subcategory, SUM(l.qty < 0), SUM(l.qty > 0), COUNT(*)
+                 FROM transactions t JOIN categories c ON c.id = t.category_id JOIN legs l ON l.transaction_id = t.id
+                 WHERE l.date >= ?1 GROUP BY c.id",
+            )?;
+            let uses: Vec<(String, i64, i64, i64)> = stmt
+                .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            let count = |name: &str, which: usize| {
+                uses.iter().find(|u| u.0 == name).map(|u| [u.1, u.2, u.3][which]).unwrap_or(0)
+            };
+            let all = app.db.categories()?;
+            let list = |kind: CategoryKind, which: usize| {
+                let mut names: Vec<String> = all
+                    .iter()
+                    .filter(|(c, _, k)| *k == kind && c != UNCATEGORIZED)
+                    .map(|(c, s, _)| format!("{c}/{s}"))
+                    .collect();
+                // most used first, then alphabetical (the list from the database is sorted)
+                names.sort_by_key(|n| std::cmp::Reverse(count(n, which)));
+                names
+            };
+            let categories = CategoryLists { expense: list(CategoryKind::Flow, 0), income: list(CategoryKind::Flow, 1), same_kind: list(kind, 2) };
+            let all_accounts = app.db.accounts()?;
+            let brokers: Vec<usize> =
+                all_accounts.iter().enumerate().filter(|(_, a)| a.kind == budgetbash_core::AccountKind::Broker).map(|(i, _)| i).collect();
+            let etfs: Vec<EtfChoice> = app
                 .db
-                .categories()?
+                .assets()?
                 .into_iter()
-                .filter(|(c, _, k)| *k == CategoryKind::Flow && c != UNCATEGORIZED)
-                .map(|(c, s, _)| format!("{c}/{s}"))
+                .filter(|a| a.kind == AssetKind::Etf)
+                .map(|a| EtfChoice { code: a.code, name: a.name })
                 .collect();
+            // the broker with the most ETF movements
+            let etf_broker: Option<String> = app
+                .db
+                .conn()
+                .query_row(
+                    "SELECT a.name FROM legs l JOIN accounts a ON a.id = l.account_id JOIN assets s ON s.code = l.asset
+                     WHERE s.kind = 'etf' GROUP BY a.name ORDER BY COUNT(*) DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            let default_broker = etf_broker.and_then(|n| accounts.iter().position(|a| *a == n)).or(brokers.first().copied());
+            out = Some(FormData { accounts, brokers, default_broker, etfs, categories });
             Ok(())
         });
-        if accounts.is_empty() {
-            return;
+        out.filter(|d| !d.accounts.is_empty())
+    }
+
+    /// Cash, units held, average cost and last price for a Buy/Sell form, without the edited
+    /// transaction's own legs.
+    fn trade_context(&self, form: &TxnForm) -> Option<TradeContext> {
+        if !form.kind.is_trade() {
+            return None;
         }
+        let date = NaiveDate::parse_from_str(form.date.trim(), "%Y-%m-%d").ok()?;
+        let etf = form.current_etf()?;
+        let account = &form.accounts[form.account];
+        let own = |asset: &str| -> Decimal {
+            form.editing
+                .iter()
+                .flat_map(|e| e.legs.iter())
+                .filter(|l| l.account == *account && l.asset == asset && l.date <= date)
+                .map(|l| l.qty.to_decimal())
+                .sum()
+        };
+        let cash = self.db.balance(account, "EUR", date).ok()?.to_decimal() - own("EUR");
+        let held = self.db.balance(account, &etf.code, date).ok()?.to_decimal() - own(&etf.code);
+        let avg_cost = self
+            .db
+            .holdings(date, &AssetFilter::Asset(etf.code.clone()))
+            .ok()?
+            .into_iter()
+            .next()
+            .filter(|h| !h.qty.is_zero())
+            .map(|h| (h.cost_basis / h.qty.to_decimal()).round_dp(2));
+        let price = self.db.price_at(&etf.code, date).ok()?;
+        Some(TradeContext { cash, held, avg_cost, price })
+    }
+
+    pub fn open_add_form(&mut self) {
+        let Some(data) = self.form_data(CategoryKind::Flow) else { return };
+        let accounts = data.accounts.clone();
         // default account: the filtered one, else the one with the most movements
         let busiest: Option<String> = self
             .db
@@ -763,19 +747,21 @@ impl App {
         } else {
             Period::Month(self.year, self.month).range().1
         };
-        self.modal = Some(Modal::Add(Box::new(AddForm {
-            kind: AddKind::Expense,
-            date: date.to_string(),
-            account,
-            to_account: (account + 1) % accounts.len(),
-            amount: String::new(),
-            category: String::new(),
-            description: String::new(),
-            field: 3,
-            accounts,
-            categories,
-            error: None,
-        })));
+        self.modal = Some(Modal::Form(Box::new(TxnForm::new(data, account, date))));
+    }
+
+    fn open_edit_form(&mut self) {
+        let Some(t) = self.selected_txn().cloned() else { return };
+        for leg in &t.legs {
+            let year = leg.date.year();
+            if self.db.is_year_closed(year).unwrap_or(false) {
+                return self.info(format!("year {year} is closed: #{} is read-only", t.id));
+            }
+        }
+        let Some(data) = self.form_data(t.kind) else { return };
+        let mut form = TxnForm::edit(&t, data);
+        form.trade = self.trade_context(&form);
+        self.modal = Some(Modal::Form(Box::new(form)));
     }
 
     fn accounts_key(&mut self, key: KeyEvent) {
@@ -795,13 +781,16 @@ impl App {
                     self.info("no unmatched transfers");
                     return;
                 };
-                if data.candidates.is_empty() {
-                    self.info(format!(
-                        "no opposite amount on another account within ±{LINK_WINDOW_DAYS} days: add the other side (n) or import it"
-                    ));
-                    return;
+                let candidates = data.candidates.clone();
+                let accounts: Vec<String> = match self.db.accounts() {
+                    Ok(all) => all.into_iter().map(|a| a.name).filter(|a| *a != leg.account).collect(),
+                    Err(e) => return self.error(&e),
+                };
+                if accounts.is_empty() {
+                    return self.info("no other account to put the other side on");
                 }
-                self.modal = Some(Modal::Link { leg, candidates: data.candidates.clone(), selected: 0 });
+                let account = guess_other_account(&leg, &accounts);
+                self.modal = Some(Modal::Link { leg, candidates, selected: 0, accounts, account });
             }
             KeyCode::Char('n') => self.open_add_form(),
             KeyCode::Char('p') => {
@@ -855,26 +844,6 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => {}
                 _ => self.modal = Some(Modal::ConfirmDelete { txn_id, summary }),
             },
-            Modal::Recategorize { txn_id, mut picker } => {
-                if cancel {
-                    return;
-                }
-                if key.code == KeyCode::Enter {
-                    let Some(choice) = picker.current() else {
-                        self.modal = Some(Modal::Recategorize { txn_id, picker });
-                        return;
-                    };
-                    let (c, s) = choice.split_once('/').unwrap_or((&choice, ""));
-                    match self.db.update_category(txn_id, c, s) {
-                        Ok(()) => self.info(format!("#{txn_id} -> {choice}")),
-                        Err(e) => self.error(&e),
-                    }
-                    self.attempt(App::reload);
-                    return;
-                }
-                picker.key(key);
-                self.modal = Some(Modal::Recategorize { txn_id, picker });
-            }
             Modal::FilterAccount(mut picker) | Modal::FilterCategory(mut picker) if !cancel && key.code != KeyCode::Enter => {
                 picker.key(key);
                 let is_account = picker.title.contains("account");
@@ -895,64 +864,118 @@ impl App {
                     self.attempt(App::load_txns);
                 }
             }
-            Modal::Link { leg, candidates, mut selected } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = selected.saturating_sub(1);
-                    self.modal = Some(Modal::Link { leg, candidates, selected });
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    selected = (selected + 1).min(candidates.len().saturating_sub(1));
-                    self.modal = Some(Modal::Link { leg, candidates, selected });
-                }
-                KeyCode::Enter => {
-                    let other = &candidates[selected].leg;
-                    match self.db.link_transfers(&[leg.transaction_id, other.transaction_id], None) {
-                        Ok(id) => self.info(format!("linked {} {} with {} {} (#{id})", leg.account, leg.qty, other.account, other.qty)),
-                        Err(e) => self.error(&e),
-                    }
-                    self.attempt(App::reload);
-                }
-                _ => self.modal = Some(Modal::Link { leg, candidates, selected }),
-            },
-            Modal::Add(mut form) => {
-                if cancel {
-                    return;
-                }
-                let n = form.fields().len();
+            Modal::Link { leg, candidates, mut selected, accounts, mut account } => {
+                let add_row = candidates.len();
                 match key.code {
-                    KeyCode::Enter => match form.build() {
-                        Ok(txn) => match self.db.add_transaction(&txn) {
-                            Ok(id) => {
-                                self.info(format!("added #{id}"));
-                                self.attempt(App::reload);
-                                return;
-                            }
-                            Err(e) => form.error = Some(e.to_string()),
-                        },
-                        Err(msg) => form.error = Some(msg),
-                    },
-                    KeyCode::Down | KeyCode::Tab => form.field = (form.field + 1) % n,
-                    KeyCode::Up | KeyCode::BackTab => form.field = (form.field + n - 1) % n,
-                    KeyCode::Right => form.cycle(true),
-                    KeyCode::Left => form.cycle(false),
-                    KeyCode::Char(' ') if form.text_mut().is_none() => form.cycle(true),
-                    KeyCode::Backspace => {
-                        if let Some(t) = form.text_mut() {
-                            t.pop();
-                        }
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1).min(add_row),
+                    KeyCode::Left | KeyCode::Right => {
+                        selected = add_row;
+                        let n = accounts.len();
+                        account = if key.code == KeyCode::Left { (account + n - 1) % n } else { (account + 1) % n };
                     }
-                    KeyCode::Char(c) => {
-                        if let Some(t) = form.text_mut() {
-                            t.push(c);
+                    KeyCode::Enter if selected < add_row => {
+                        let other = &candidates[selected].leg;
+                        match self.db.link_transfers(&[leg.transaction_id, other.transaction_id], None) {
+                            Ok(id) => self.info(format!("linked {} {} with {} {} (#{id})", leg.account, leg.qty, other.account, other.qty)),
+                            Err(e) => self.error(&e),
                         }
+                        self.attempt(App::reload);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        let other = &accounts[account];
+                        match self.db.complete_transfer(leg.transaction_id, other) {
+                            Ok(()) => {
+                                let (from, to) = if leg.qty.minor < 0 { (leg.account.as_str(), other.as_str()) } else { (other.as_str(), leg.account.as_str()) };
+                                self.info(format!("#{}: {from} → {to} {} on {}", leg.transaction_id, crate::fmt::amount(leg.qty.abs()), leg.date.format("%d/%m/%Y")));
+                            }
+                            Err(e) => self.error(&e),
+                        }
+                        self.attempt(App::reload);
+                        return;
                     }
                     _ => {}
                 }
-                if form.field >= form.fields().len() {
-                    form.field = form.fields().len() - 1;
+                self.modal = Some(Modal::Link { leg, candidates, selected, accounts, account });
+            }
+            Modal::ImportFile(mut files) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => match files.chosen().and_then(|path| self.plan_import(path)) {
+                    Ok(review) => self.modal = Some(Modal::ImportPlan(Box::new(review))),
+                    Err(msg) => {
+                        files.error = Some(msg);
+                        self.modal = Some(Modal::ImportFile(files));
+                    }
+                },
+                _ => {
+                    files.picker.key(key);
+                    files.error = None;
+                    self.modal = Some(Modal::ImportFile(files));
                 }
-                self.modal = Some(Modal::Add(form));
+            },
+            Modal::ImportPlan(mut review) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if !review.writes_anything() => {}
+                KeyCode::Enter => match self.db.apply_import_with_backup(&review.plan, &review.files) {
+                    Ok(applied) => {
+                        let r = &applied.result;
+                        let mut text = format!("imported {}", r.inserted);
+                        if r.unmapped > 0 {
+                            text += &format!(" ({} uncategorized: u on Transactions)", r.unmapped);
+                        }
+                        if r.adopted > 0 {
+                            text += &format!(" · {} matched hand-entered rows", r.adopted);
+                        }
+                        if r.linked > 0 {
+                            text += &format!(" · {} transfers linked", r.linked);
+                        }
+                        if r.unmatched_transfers > 0 {
+                            text += &format!(" · {} transfers waiting for the other side (l on Accounts)", r.unmatched_transfers);
+                        }
+                        let backup = applied.backup.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        self.info(format!("{text} · backup {backup}"));
+                        self.attempt(App::reload);
+                    }
+                    Err(e) => {
+                        review.error = Some(e.to_string());
+                        self.modal = Some(Modal::ImportPlan(review));
+                    }
+                },
+                KeyCode::Up | KeyCode::Char('k') => {
+                    review.scroll = review.scroll.saturating_sub(1);
+                    self.modal = Some(Modal::ImportPlan(review));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    review.scroll = (review.scroll + 1).min(review.plan.rows.len().saturating_sub(1));
+                    self.modal = Some(Modal::ImportPlan(review));
+                }
+                _ => self.modal = Some(Modal::ImportPlan(review)),
+            },
+            Modal::Form(mut form) => {
+                if cancel && form.picker.is_none() {
+                    return;
+                }
+                if !form.key(key) {
+                    form.trade = self.trade_context(&form);
+                    self.modal = Some(Modal::Form(form));
+                    return;
+                }
+                let result = form.build().and_then(|txn| match &form.editing {
+                    Some(e) => self.db.update_transaction(e.id, &txn).map(|()| format!("saved #{}", e.id)).map_err(|e| e.to_string()),
+                    None => self.db.add_transaction(&txn).map(|id| format!("added #{id}")).map_err(|e| e.to_string()),
+                });
+                match result {
+                    Ok(text) => {
+                        self.info(text);
+                        self.attempt(App::reload);
+                    }
+                    Err(msg) => {
+                        form.error = Some(msg);
+                        self.modal = Some(Modal::Form(form));
+                    }
+                }
             }
         }
     }
@@ -965,4 +988,11 @@ fn asset_label(code: &str, name: &str, kind: AssetKind) -> String {
     } else {
         code.to_string()
     }
+}
+
+/// Index of the account the other side most likely belongs to: one named in the description or
+/// label (e.g. "Revolut**8590* Dublin", "ToBBVA"), else the first one.
+fn guess_other_account(leg: &UnmatchedLeg, accounts: &[String]) -> usize {
+    let text = format!("{} {}", leg.description, leg.subcategory).to_lowercase();
+    accounts.iter().position(|a| text.contains(&a.to_lowercase())).unwrap_or(0)
 }

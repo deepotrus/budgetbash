@@ -164,3 +164,58 @@ fn delete_works_in_open_years_only() {
     assert!(matches!(db.delete_transaction(id), Err(Error::YearClosed(2025))));
     assert!(matches!(db.update_category(id, "Other", "Other"), Err(Error::YearClosed(2025))));
 }
+
+#[test]
+fn update_transaction_replaces_fields_and_keeps_the_id() {
+    let mut db = base();
+    let id = flow(&mut db, "2025-06-01", "Hype", "-10", "Groceries", "Food");
+    let leg_id = db.transaction(id).unwrap().legs[0].id;
+    let edit = NewTransaction::flow("Leisure", "Food", "pizza", leg("BBVA", "EUR", "2025-06-03", "-12.50"));
+    db.update_transaction(id, &edit).unwrap();
+    let t = db.transaction(id).unwrap();
+    assert_eq!((t.category.as_str(), t.subcategory.as_str(), t.description.as_str(), t.source.as_str()), ("Leisure", "Food", "pizza", "manual"));
+    assert_eq!(t.legs.len(), 1);
+    assert_eq!((t.legs[0].id, t.legs[0].account.as_str(), t.legs[0].date, t.legs[0].qty.minor), (leg_id, "BBVA", d("2025-06-03"), -1250));
+
+    // expense -> transfer adds the other side; transfer -> expense removes it
+    let to_transfer =
+        NewTransaction::transfer("to cash", vec![leg("BBVA", "EUR", "2025-06-03", "-12.50"), leg("Cash", "EUR", "2025-06-04", "12.50")]);
+    db.update_transaction(id, &to_transfer).unwrap();
+    let t = db.transaction(id).unwrap();
+    assert_eq!((t.kind, t.status, t.legs.len()), (CategoryKind::Transfer, TxnStatus::Ok, 2));
+    assert_eq!(t.legs[0].id, leg_id);
+    db.update_transaction(id, &edit).unwrap();
+    assert_eq!(db.transaction(id).unwrap().legs.len(), 1);
+    assert_eq!(db.balance("Cash", "EUR", d("2025-12-31")).unwrap().minor, 0);
+
+    // an unbalanced transfer is refused and nothing changes
+    let bad = NewTransaction::transfer("", vec![leg("BBVA", "EUR", "2025-06-03", "-12.50"), leg("Cash", "EUR", "2025-06-03", "10")]);
+    assert!(matches!(db.update_transaction(id, &bad), Err(Error::Invalid(_))));
+    assert_eq!(db.transaction(id).unwrap().category, "Leisure");
+}
+
+#[test]
+fn update_transaction_keeps_import_keys_and_refuses_closed_years() {
+    let mut db = base();
+    let mut imported = leg("Hype", "EUR", "2025-06-01", "-1");
+    imported.import_ref = Some("hype:abc123".to_string());
+    let mut txn = NewTransaction::flow("Uncategorized", "Uncategorized", "", imported.clone());
+    txn.source = "import:hype".to_string();
+    let id = db.add_transaction(&txn).unwrap();
+
+    let edit = NewTransaction::flow("Groceries", "Food", "milk", imported.clone());
+    db.update_transaction(id, &edit).unwrap();
+    let t = db.transaction(id).unwrap();
+    assert_eq!((t.source.as_str(), t.legs[0].import_ref.as_deref()), ("import:hype", Some("hype:abc123")));
+    assert!(matches!(db.add_transaction(&txn), Err(Error::Duplicate(_))), "re-import still detected");
+
+    // another transaction cannot take the key
+    let other = flow(&mut db, "2025-06-02", "Hype", "-2", "Groceries", "Food");
+    assert!(matches!(db.update_transaction(other, &edit), Err(Error::Duplicate(_))));
+
+    // moving into a closed year, or editing a closed-year transaction, is refused
+    let into_2024 = NewTransaction::flow("Groceries", "Food", "", leg("Hype", "EUR", "2024-12-30", "-2"));
+    assert!(matches!(db.update_transaction(other, &into_2024), Err(Error::YearClosed(2024))));
+    db.conn().execute("UPDATE years SET closed = 1 WHERE year = 2025", []).unwrap();
+    assert!(matches!(db.update_transaction(id, &edit), Err(Error::YearClosed(2025))));
+}

@@ -242,12 +242,12 @@ fn import(db: &mut Db, bank: &str, rest: &[&str]) -> Result<()> {
         println!("DRY RUN: nothing written. Run again with --apply (a backup is made first).");
         return Ok(());
     }
-    let backup = db.backup(db.path().parent().map(|p| p.join("backups")).unwrap_or_else(|| PathBuf::from("backups")))?;
-    println!("backup: {}", backup.display());
-    let result = db.apply_import(&plan)?;
-    for file in &files {
-        println!("archived: {}", db.archive_import_file(bank, file)?.display());
+    let applied = db.apply_import_with_backup(&plan, &files)?;
+    println!("backup: {}", applied.backup.display());
+    for archived in &applied.archived {
+        println!("archived: {}", archived.display());
     }
+    let result = applied.result;
     println!(
         "IMPORT: {} inserted ({} uncategorized), {} matched hand-entered rows, {} transfers linked, {} transfers waiting for the other side",
         result.inserted, result.unmapped, result.adopted, result.linked, result.unmatched_transfers

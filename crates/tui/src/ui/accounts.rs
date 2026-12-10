@@ -21,7 +21,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let [balances, unmatched] = Layout::vertical([Constraint::Min(0), Constraint::Length(unmatched_h)]).areas(left);
     let n = data.holdings.len() as u16;
     let [holdings, allocation, prices] =
-        Layout::vertical([Constraint::Length(n + 4), Constraint::Min(0), Constraint::Length((n + 2).max(3))]).areas(right);
+        Layout::vertical([Constraint::Length(n + 4 + u16::from(!data.realized.is_zero())), Constraint::Min(0), Constraint::Length((n + 2).max(3))]).areas(right);
     draw_balances(frame, app, data, balances);
     draw_unmatched(frame, app, data, unmatched);
     draw_holdings(frame, data, holdings);
@@ -89,10 +89,10 @@ fn draw_unmatched(frame: &mut Frame, app: &App, data: &AccountsData, area: Rect)
     }
     lines.push(Line::raw(""));
     let hint = match data.candidates.len() {
-        0 => format!(" no other side within ±{LINK_WINDOW_DAYS} days: import it or add it (n)"),
+        0 => format!(" no other side within ±{LINK_WINDOW_DAYS} days: l to add it on another account"),
         n => format!(" {n} possible other side(s): l to link"),
     };
-    lines.push(Line::from(Span::styled(hint, Style::default().fg(if data.candidates.is_empty() { DIM } else { GREEN }))));
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(GREEN))));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -132,6 +132,13 @@ fn draw_holdings(frame: &mut Frame, data: &AccountsData, area: Rect) {
         Span::styled(rfit(&signed0(gain), 9), Style::default().fg(color).bold()),
         Span::styled(rfit(&if tc > Decimal::ZERO { pct(gain / tc) } else { "-".to_string() }, 9), Style::default().fg(color).bold()),
     ]));
+    if !data.realized.is_zero() {
+        let color = if data.realized > Decimal::ZERO { GREEN } else { RED };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {}", fit("realized by sells so far (average cost)", name_w + 23 + 20)), Style::default().fg(DIM)),
+            Span::styled(rfit(&signed0(data.realized), 9), Style::default().fg(color)),
+        ]));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

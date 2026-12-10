@@ -66,6 +66,7 @@ impl Db {
     pub fn add_transaction(&mut self, txn: &NewTransaction) -> Result<i64> {
         let legs = self.check_legs(&txn.legs)?;
         check_kind_rules(txn.kind, txn.status, &legs)?;
+        self.check_oversell(txn, None)?;
         let mut refs = BTreeSet::new();
         for import_ref in legs.iter().filter_map(|l| l.import_ref.as_ref()) {
             if !refs.insert(import_ref) || self.leg_by_import_ref(import_ref)?.is_some() {
@@ -160,6 +161,58 @@ impl Db {
         Ok(())
     }
 
+    /// Replace a transaction's category, description, status and legs, keeping its id and source.
+    /// Legs are updated in place by position (so a leg keeps its id and `source_ref`); extra old
+    /// legs are deleted, extra new ones inserted. Import keys come from the new legs. Refused if an
+    /// old or a new leg is in a closed year.
+    pub fn update_transaction(&mut self, id: i64, txn: &NewTransaction) -> Result<()> {
+        let old = self.transaction(id)?;
+        for leg in &old.legs {
+            if self.is_year_closed(leg.date.year())? {
+                return Err(Error::YearClosed(leg.date.year()));
+            }
+        }
+        let legs = self.check_legs(&txn.legs)?;
+        check_kind_rules(txn.kind, txn.status, &legs)?;
+        self.check_oversell(txn, Some(&old))?;
+        let mut refs = BTreeSet::new();
+        for import_ref in legs.iter().filter_map(|l| l.import_ref.as_ref()) {
+            let elsewhere = matches!(self.leg_by_import_ref(import_ref)?, Some((owner, _)) if owner != id);
+            if !refs.insert(import_ref) || elsewhere {
+                return Err(Error::Duplicate(import_ref.clone()));
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        for leg in &legs {
+            ensure_open_year(&tx, leg.date.year())?;
+        }
+        let category_id = category_id(&tx, &txn.category, &txn.subcategory, txn.kind)?;
+        tx.execute(
+            "UPDATE transactions SET category_id = ?1, description = ?2, status = ?3 WHERE id = ?4",
+            params![category_id, txn.description, txn.status.as_str(), id],
+        )?;
+        // clear keys first so moving a key between legs of this transaction cannot collide
+        tx.execute("UPDATE legs SET import_ref = NULL WHERE transaction_id = ?1", [id])?;
+        for (i, leg) in legs.iter().enumerate() {
+            match old.legs.get(i) {
+                Some(o) => {
+                    tx.execute(
+                        "UPDATE legs SET account_id = ?1, asset = ?2, date = ?3, qty = ?4, import_ref = ?5 WHERE id = ?6",
+                        params![leg.account_id, leg.asset, leg.date, leg.qty, leg.import_ref, o.id],
+                    )
+                    .map_err(|e| map_sql(e, leg.date.year()))?;
+                }
+                None => insert_legs(&tx, id, std::slice::from_ref(leg))?,
+            }
+        }
+        for o in old.legs.iter().skip(legs.len()) {
+            tx.execute("DELETE FROM legs WHERE id = ?1", [o.id]).map_err(|e| map_sql(e, o.date.year()))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Change category/subcategory (same kind). Refused in closed years.
     pub fn update_category(&mut self, id: i64, category: &str, subcategory: &str) -> Result<()> {
         let txn = self.transaction(id)?;
@@ -185,6 +238,34 @@ impl Db {
             out.push((c, s, CategoryKind::from_str(&k)?));
         }
         Ok(out)
+    }
+
+    /// A trade cannot sell more units than the account holds on its date (`replacing`: the
+    /// transaction being edited, whose own legs do not count).
+    fn check_oversell(&self, txn: &NewTransaction, replacing: Option<&Transaction>) -> Result<()> {
+        if txn.kind != CategoryKind::Trade {
+            return Ok(());
+        }
+        for leg in txn.legs.iter().filter(|l| l.asset != "EUR" && l.qty < rust_decimal::Decimal::ZERO) {
+            let mut held = self.balance(&leg.account, &leg.asset, leg.date)?;
+            for own in replacing.iter().flat_map(|t| t.legs.iter()) {
+                if own.account == leg.account && own.asset == leg.asset && own.date <= leg.date {
+                    held.minor -= own.qty.minor;
+                }
+            }
+            let sold = Amount::from_decimal(-leg.qty, held.unit)?;
+            if sold.minor > held.minor {
+                return Err(Error::Invalid(format!(
+                    "{} holds {} {} on {}: cannot sell {}",
+                    leg.account,
+                    held,
+                    leg.asset,
+                    leg.date.format("%d/%m/%Y"),
+                    sold
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn check_legs(&self, legs: &[NewLeg]) -> Result<Vec<CheckedLeg>> {

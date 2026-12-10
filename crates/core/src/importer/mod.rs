@@ -394,6 +394,18 @@ impl Db {
         Ok(result)
     }
 
+    /// What `bb import … --apply` and the interface do: back up the database into
+    /// `<db dir>/backups/`, apply the plan, then archive the imported files.
+    pub fn apply_import_with_backup(&mut self, plan: &ImportPlan, files: &[PathBuf]) -> Result<AppliedImport> {
+        let backup = self.backup(self.path().parent().map(|p| p.join("backups")).unwrap_or_else(|| PathBuf::from("backups")))?;
+        let result = self.apply_import(plan)?;
+        let mut archived = Vec::new();
+        for file in files {
+            archived.push(self.archive_import_file(&plan.profile, file)?);
+        }
+        Ok(AppliedImport { backup, result, archived })
+    }
+
     /// Keep a copy of an imported file: `<db dir>/imports/<profile>/<timestamp>-<file name>`.
     pub fn archive_import_file(&self, profile: &str, file: &Path) -> Result<PathBuf> {
         let dir = self.path().parent().unwrap_or(Path::new(".")).join("imports").join(profile);
@@ -403,6 +415,14 @@ impl Db {
         std::fs::copy(file, &target)?;
         Ok(target)
     }
+}
+
+/// Result of `apply_import_with_backup`.
+#[derive(Debug, Clone)]
+pub struct AppliedImport {
+    pub backup: PathBuf,
+    pub result: ImportResult,
+    pub archived: Vec<PathBuf>,
 }
 
 /// The transaction a new row becomes, and the other account for transfers.
